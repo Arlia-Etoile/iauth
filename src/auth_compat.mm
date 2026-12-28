@@ -435,6 +435,9 @@ bool url_is_icloud_host(NSString* urlStr) {
          [host isEqualToString:@"icloud.com.cn"] || [host hasSuffix:@".icloud.com.cn"];
 }
 
+// Where accountsd fetches the service tokens again when it renews an Apple Account in the background.
+static NSString* const kPrefpaneDelegatesPath = @"/setup/prefpane/loginDelegates";
+
 bool url_is_aa_token_exchange(NSString* urlStr) {
   if (!url_is_icloud_host(urlStr)) return false;
   NSURL* u = [NSURL URLWithString:urlStr];
@@ -445,6 +448,7 @@ bool url_is_aa_token_exchange(NSString* urlStr) {
     return false;
   }
   return [path hasPrefix:@"/setup/iosbuddy/loginDelegates"] ||
+         [path hasPrefix:kPrefpaneDelegatesPath] ||
          [path hasPrefix:@"/setup/signin/v2/login"] ||
          [path hasPrefix:@"/setup/account/loginOrCreateAccount"];
 }
@@ -1246,6 +1250,16 @@ static void hook_acd_renew(id self, SEL _cmd, id account, id options, id comp) {
       }
       return;
     }
+    if (!is_interactive && !get_cached_gsa_identity(nullptr, nullptr, nullptr)) {
+      // Without idroid-anisetted no renewal can work, and AuthKit reports that as "rejected": the
+      // credentials then count as bad, and iOS asks for the password even once the daemon is back.
+      logf("ACD renewCredentials postponed, no anisette: client=%s type=%s", cstr, acctType.UTF8String ?: "?");
+      if (comp) {
+        void (^cb)(NSNumber*, NSError*) = comp;
+        cb(@(2), [NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorCannotConnectToHost userInfo:nil]);  // ...ResultFailed
+      }
+      return;
+    }
     if (!is_interactive) {
       pthread_mutex_lock(&g_aa_renew_mu);
       NSArray<NSNumber*>* last = acctIdent ? g_aa_renewed[acctIdent] : nil;
@@ -1727,6 +1741,15 @@ static id align_aa_token_exchange_req(id reqObj, const char* tag) {
     [mreq setValue:md forHTTPHeaderField:@"X-Apple-MD"];
     [mreq setValue:mdm forHTTPHeaderField:@"X-Apple-MD-M"];
   }
+  // Unlike the sign-in requests, this one does not pass through an Absinthe signer, so sign it here.
+  if ([mreq.URL.path hasPrefix:kPrefpaneDelegatesPath] &&
+      [mreq valueForHTTPHeaderField:@"X-MMe-Nas-Qualify"] == nil) {
+    NSData* sig = fetch_nac_relay_sig(mreq.HTTPBody ?: [NSData data]);
+    if (sig.length > 0) {
+      [mreq setValue:[sig base64EncodedStringWithOptions:0] forHTTPHeaderField:@"X-MMe-Nas-Qualify"];
+    }
+    logf("%s prefpane NAC sig=%lu", tag, static_cast<unsigned long>(sig.length));
+  }
   NSString* hkeys = join_key_names(mreq.allHTTPHeaderFields);
   NSString* auth = [mreq valueForHTTPHeaderField:@"Authorization"];
   NSString* authScheme = @"none";
@@ -1851,6 +1874,35 @@ static void hook_aa_ctx_appleid_hdrs(id self, SEL _cmd, id session, id task, id 
   });
 }
 
+// The prefpane answer names the account only inside its delegates, but AppleAccount reads a "dsid" at
+// the top, as the iosbuddy answer has it. Returns the answer with that added, or `data` as it was.
+static id add_delegates_dsid(id httpResponse, id data) {
+  if (![httpResponse isKindOfClass:[NSHTTPURLResponse class]] || ![data isKindOfClass:[NSData class]]) return data;
+  NSHTTPURLResponse* hr = (NSHTTPURLResponse*)httpResponse;
+  NSData* body = (NSData*)data;
+  if (hr.statusCode != 200 || ![hr.URL.path hasPrefix:kPrefpaneDelegatesPath] ||
+      body.length == 0 || body.length >= 262144) {
+    return data;
+  }
+  NSPropertyListFormat fmt = NSPropertyListXMLFormat_v1_0;
+  id root = [NSPropertyListSerialization propertyListWithData:body options:0 format:&fmt error:nil];
+  if (![root isKindOfClass:[NSDictionary class]] || root[@"dsid"] != nil) return data;
+  auto as_dict = [](id o) -> NSDictionary* { return [o isKindOfClass:[NSDictionary class]] ? o : nil; };
+  NSDictionary* info = as_dict(as_dict(as_dict(as_dict(root[@"delegates"])[@"com.apple.mobileme"])
+                                           [@"service-data"])[@"appleAccountInfo"]);
+  id dsid = info[@"dsid"] ?: info[@"dsPrsID"];
+  if ([dsid isKindOfClass:[NSNumber class]]) dsid = [dsid stringValue];
+  if (![dsid isKindOfClass:[NSString class]] || [(NSString*)dsid length] == 0) {
+    logf("AAResponse prefpane delegates without a dsid");
+    return data;
+  }
+  NSMutableDictionary* patched = [root mutableCopy];
+  patched[@"dsid"] = dsid;
+  NSData* out = [NSPropertyListSerialization dataWithPropertyList:patched format:fmt options:0 error:nil];
+  logf("AAResponse prefpane delegates: added dsid ok=%d", out.length > 0 ? 1 : 0);
+  return out.length > 0 ? out : data;
+}
+
 typedef id (*aa_resp_init_fn_t)(__attribute__((ns_consumed)) id, SEL, id, id, id)
     __attribute__((ns_returns_retained));
 static aa_resp_init_fn_t orig_aa_resp_init_media = nullptr;
@@ -1858,6 +1910,7 @@ __attribute__((ns_returns_retained))
 static id hook_aa_resp_init_media(__attribute__((ns_consumed)) id self, SEL _cmd,
                                   id httpResponse, id data, id mediaType) {
   if (!orig_aa_resp_init_media) return nil;
+  data = add_delegates_dsid(httpResponse, data);
   id ret = orig_aa_resp_init_media(self, _cmd, httpResponse, data, mediaType);
   if (ret && [httpResponse isKindOfClass:[NSHTTPURLResponse class]]) {
     NSHTTPURLResponse* hr = (NSHTTPURLResponse*)httpResponse;
